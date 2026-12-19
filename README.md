@@ -8,10 +8,11 @@ CarKey Firmware 是运行在 ESP32-C3 / ESP32-S3 上的车载蓝牙钥匙固件�
 
 - HarmonyOS 客户端：[`w-async-owl/carkey-harmony`](https://github.com/w-async-owl/carkey-harmony)
 - App 下载：[App Releases](https://github.com/w-async-owl/carkey-harmony/releases)
-- 当前推荐搭配：**固件 2.2.11 对应 App 1.4.3**
+- 当前推荐搭配：**固件 2.2.13 对应 App 1.4.4**
 
 | App 版本 | 推荐固件版本 | 说明 |
 |---|---|---|
+| 1.4.4 | 2.2.13 | 修复 2.2.12 PWR 时效无符号下溢导致的日志刷屏；2.2.12 起带 pwrSt 15 秒时效 |
 | 1.4.3 | 2.2.11 | 支持 `Q:canstat` 的 `retryIn` 熔断倒计时 |
 | 1.4.1 / 1.4.2 | 2.2.10 ~ 2.2.11 | 支持发射功率挡位显示；旧固件没有 `retryIn` 时自动降级显示 |
 

@@ -611,6 +611,10 @@ static bool legacyControl(uint8_t cmd, BLERemoteCharacteristic* w,
     uint8_t pl[16];
     if (waitFrame(pl, 60)) {
       if (pl[0] == 0x24 && pl[1] == 0xE5) {
+        /* ★ 2.2.12：和 DK 分支对齐 —— 回执里 [2] 是命令回显，对不上的
+           是上一条的晚到回执，不能算到当前这条头上。 */
+        uint8_t echo = pl[2];
+        if (echo != 0 && echo != cmd) continue;
         // 整帧字节 5 = payload[3]
         int r = pl[3];
         if (resOut) *resOut = r;
@@ -1071,6 +1075,16 @@ static uint8_t doJob(uint8_t cmd) {
       g_legacyKeyOk = true;
       g_kAuthMs = millis();
       logf("legacy auth %lums", (unsigned long)(millis() - tL));
+    } else if (cmd != 0) {
+      /* ★ 2.2.12：热会话复用跳过整轮握手，但也跳过了 LEGACY_WAKE_FRAME。
+         真机日志（2026-12-19）：锁车后 4 秒按门把手，hot 复用的 0x05 在 63ms
+         收到 0x24E5 res=1，但 0x407 一直不翻（车实际没解锁），疑似车身已休眠
+         只剩蓝牙模块回执。复用热会话时补一枪唤醒帧再发控车帧。 */
+      clearRx();
+      writeFrame(w, LEGACY_WAKE_FRAME, 7);
+      vTaskDelay(pdMS_TO_TICKS(250));
+      clearRx();
+      logAdd("legacy hot wake");
     }
 
     int res = -1;
@@ -1086,9 +1100,18 @@ static uint8_t doJob(uint8_t cmd) {
     if (res >= 0) { g_ackRes = (uint8_t)res; g_ackCmd = cmd; g_ackMs = millis(); }
     g_detail = String(ok ? "legacy ok r" : "legacy ctrl r") + String(res);
     g_kCli = cli; g_kW = w; g_kN = n; g_kAddr = g_lastAddr;
-    g_kLast = millis(); g_kAuthMs = millis();
+    g_kLast = millis();
     logf("legacy done %lums %s", (unsigned long)(millis() - tJob), g_detail.c_str());
-    if (ok) return BLE_JOB_OK;
+    if (ok) {
+      g_kAuthMs = millis();
+      return BLE_JOB_OK;
+    }
+    /* ★ 2.2.12：失败不再刷新 g_kAuthMs / 不再保持热会话。
+       原来失败也把 g_kAuthMs 刷成当前时间，g_legacyKeyOk 仍为 true →
+       每次微动解锁都继续复用同一条可能已僵死的会话，表现为「一直解不开，
+       只有等 3 分钟热会话自然过期/重启才好」。失败后强制下一次重新握手。 */
+    g_legacyKeyOk = false;
+    logAdd("legacy ctrl fail -> reauth next");
     return (res < 0) ? BLE_JOB_NO_ACK : BLE_JOB_ACK_FAIL;
   }
   // ═══════════════════ 老钥匙分流结束 ═══════════════════

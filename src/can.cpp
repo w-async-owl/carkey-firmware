@@ -219,6 +219,12 @@ static uint8_t  g_doorStateLast = 0;    /* 最近一次 0x4FE b0 */
 #define PWR_IG_DWELL_MS 400      /* 「通电未启动」要稳定这么久才允许发启动指令 */
 #define PWR_WANT_MS     30000    /* 触发后最多等这么久（等不到「通电」就放弃） */
 #define PWR_OK_MS       20000    /* 发完指令后多久内看到 A4 算启动成功 */
+/* ★ 2.2.12：0x36E 状态时效。原来 g_pwrState 是「最后一次看到就永久保持」：
+   车下电/休眠后 0x36E 不再发、或 CAN 风暴重装漏掉下电帧，就会一直卡在
+   上一次的 IG（App 显示「已上电」、H:reboot/定时重启被 pwr==1 拒绝）。
+   超过这个时间没收到 0x36E（或总线太久没有任何帧 / CAN down），按未知处理。 */
+#define PWR_STALE_MS    15000UL
+static uint32_t g_lastRxMs     = 0;      /* 最近收到任意 CAN 帧的时刻 */
 
 enum { PWR_ST_UNKNOWN = -1, PWR_ST_OFF = 0, PWR_ST_IG = 1, PWR_ST_RUN = 2 };
 
@@ -547,8 +553,16 @@ static const char* pwrStateName(int8_t st) {
     default:         return "?";
   }
 }
-int8_t   canPwrState()  { return g_pwrState; }
-const char* canPwrStateName() { return pwrStateName(g_pwrState); }
+/* ★ 2.2.12：对外的电源状态必须「新鲜」。canTicks 会定期把过期的 g_pwrState
+   清成 UNKNOWN；这里再做一层兜底（CAN down / 刚重装完时的调用方直接问）。 */
+int8_t   canPwrState()  {
+  if (!g_up || g_pwrState == PWR_ST_UNKNOWN || g_pwrStateMs == 0) return PWR_ST_UNKNOWN;
+  uint32_t now = millis();
+  if ((int32_t)(now - g_pwrStateMs) > (int32_t)PWR_STALE_MS) return PWR_ST_UNKNOWN;
+  if (g_lastRxMs != 0 && (int32_t)(now - g_lastRxMs) > (int32_t)PWR_STALE_MS) return PWR_ST_UNKNOWN;
+  return g_pwrState;
+}
+const char* canPwrStateName() { return pwrStateName(canPwrState()); }
 uint32_t canPwrSeen()   { return g_pwrStateSeen; }
 uint32_t canPwrAgeMs()  { return g_pwrStateMs ? (uint32_t)(millis() - g_pwrStateMs) : 0; }
 bool     canPwrDone()   { return g_pwrDone; }
@@ -1138,6 +1152,32 @@ static void powerTick(const twai_message_t* m, uint32_t now) {
  * App 的 H:reboot 永远被 deny busy。抽成独立函数，两条路径都调用。
  * ──────────────────────────────────────────────────────────────────── */
 static void canTicks(uint32_t now) {
+  /* ★ 2.2.12：0x36E 电源状态过期清理。
+     车下电/休眠后 0x36E 会停发；如果下电帧正好被 CAN 风暴/重装漏掉，
+     g_pwrState 会永远停在 IG（App 显示「已上电」、重启被 deny pwr）。
+     CAN down、0x36E 超时、或总线整体静默超时 → 一律清回 UNKNOWN。 */
+  if (g_pwrState != PWR_ST_UNKNOWN) {
+    bool canDown  = !g_up;
+    /* ★ 2.2.13：必须用有符号差值！canLoop 开头取的 now 比他后面 drain 里
+       millis() 写进 g_pwrStateMs / g_lastRxMs 的时刻可能小 1~2ms，无符号减法
+       会溢出成 ~42 亿 → 每一帧都把状态清成 unknown，再被下一帧设回来，
+       日志 off↔unknown 刷屏（2.2.12 真机日志实锤）。 */
+    bool pwrStale = (g_pwrStateMs == 0) ||
+                    ((int32_t)(now - g_pwrStateMs) > (int32_t)PWR_STALE_MS);
+    bool rxSilent = (g_lastRxMs != 0) &&
+                    ((int32_t)(now - g_lastRxMs) > (int32_t)PWR_STALE_MS);
+    if (canDown || pwrStale || rxSilent) {
+      logf("PWR st %s->unknown (%s pwrAgo=%ums rxAgo=%ums)",
+           pwrStateName(g_pwrState),
+           canDown ? "can-down" : (pwrStale ? "pwr-stale" : "rx-silent"),
+           (unsigned)canPwrAgeMs(),
+           (unsigned)(g_lastRxMs ? (uint32_t)(millis() - g_lastRxMs) : 0));
+      g_pwrState = PWR_ST_UNKNOWN;
+      g_pwrWant = false;
+      g_pwrCmdPend = false;
+      g_pwrDone = false;
+    }
+  }
   /* ★ v2.05：上电状态机的定时部分（等 A4 超时 / 挂起触发超时）。
      帧停了也要跑，所以放在 drain 循环之外、每拍都过。 */
   pwrTick(now);
@@ -1172,7 +1212,11 @@ static void canTicks(uint32_t now) {
   if (g_doorCmd != 0 && g_pendCmd == 0) {
     g_doorCmd = 0;                       /* 已经确认过了，收工 */
   } else if (g_doorCmd != 0 && !g_doorRetried &&
-             (uint32_t)(now - g_doorSentAt) > 3000) {
+             (int32_t)(now - g_doorSentAt) > 3000) {
+    /* ★ 2.2.12：必须用有符号比较。门把手是在同一轮 lockTick 里触发的，
+       g_doorSentAt=millis() 可能比 canLoop 开头取的 now 大 1~2ms；
+       无符号减法会溢出成 ~42 亿，3 秒补发变成「立刻再发一条」，
+       日志里每次按键都是 job=30/31 连发两条，第二条常无回执。 */
     g_doorRetried = true;
     uint8_t cmd = (g_doorCmd == 2) ? BYD_CMD_LOCK : BYD_CMD_UNLOCK;
     uint32_t rid = 0;
@@ -1247,6 +1291,7 @@ void canLoop() {
     if (r != ESP_OK) break;
     n++;
     uint32_t t = millis();
+    g_lastRxMs = t;
     if (g_canSkipProc) {
       /* v1.83 隔离：只数帧，别的什么都不做（连环形都不写）。 */
       g_rxAny++;
@@ -1471,9 +1516,13 @@ String canStatJson() {
   j += "\"pwrCmd\":" + String((unsigned)g_pwrCmd) + ",";
   j += "\"brakePct\":" + String((unsigned)g_brakePct) + ",";
   j += "\"pwrCnt\":" + String(g_pwrCnt) + ",";
-  /* ── v2.05：0x36E 电源/启动状态 ── */
-  j += "\"pwrSt\":" + String((int)g_pwrState) + ",";
-  j += "\"pwrName\":\"" + String(pwrStateName(g_pwrState)) + "\",";
+  /* ── v2.05：0x36E 电源/启动状态（2.2.12：过期/CAN down 时输出 -1） ── */
+  {
+    int8_t ps = canPwrState();
+    j += "\"pwrSt\":" + String((int)ps) + ",";
+    j += "\"pwrName\":\"" + String(pwrStateName(ps)) + "\",";
+    j += "\"pwrRawSt\":" + String((int)g_pwrState) + ",";
+  }
   j += "\"pwrSeen\":" + String(g_pwrStateSeen) + ",";
   j += "\"pwrAgo\":" + String(canPwrAgeMs()) + ",";
   j += "\"pwrDone\":" + String(g_pwrDone ? "true" : "false") + ",";
