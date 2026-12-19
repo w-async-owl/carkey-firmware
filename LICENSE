@@ -1,0 +1,41 @@
+MIT License
+
+Copyright (c) 2026 CarKey Firmware contributors
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+────────────────────────────────────────────────────────────────────────
+许可范围与第三方内容说明
+
+本许可仅适用于本项目作者编写并包含在本仓库中的源代码和文档。
+
+以下内容不属于本项目作者的作品，不在 MIT 许可范围内，版权归各自权利人
+所有：
+
+  · 文件头或注释中明确标注来源的第三方代码、协议定义或数据；
+  · 任何来自比亚迪官方 App、车机固件或其他第三方工程的资源、码表及
+    二进制文件（如有包含）。
+
+本仓库保留上述内容仅用于互操作性研究与学习，不构成对再分发、商用或
+修改授权的授予。使用者应自行确认并遵守相关权利人的许可与适用法律；
+如权利人提出要求，应立即停止使用并移除相关内容。
+
+车辆控制存在风险。使用本项目即表示你理解并接受：作者不对车辆损坏、
+财产损失、数据丢失、人身伤害、保修失效、保险拒赔或法律后果承担责任。
+完整免责声明见 README.md。

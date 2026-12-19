@@ -1,0 +1,14 @@
+# ESP32-C3 SuperMini -- 4MB / A-B OTA layout
+# NOTE: this file MUST stay ASCII-only. PlatformIO reads partitions.csv with the
+#       system code page (GBK here) and dies with UnicodeDecodeError otherwise.
+#
+# 2026-12-12: switched from single-slot (2MB footprint) to A/B OTA using the
+#             full 4MB. The old table stopped at 0x200000, so 2MB of flash was
+#             never used and esp_ota_get_next_update_partition() had no slot.
+#
+# Name,     Type, SubType, Offset,    Size,      Flags
+nvs,        data, nvs,     0x9000,    0x5000,
+otadata,    data, ota,     0xE000,    0x2000,
+app0,       app,  ota_0,   0x10000,   0x1E0000,
+app1,       app,  ota_1,   0x1F0000,  0x1E0000,
+spiffs,     data, spiffs,  0x3D0000,  0x30000,

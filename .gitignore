@@ -1,0 +1,25 @@
+# PlatformIO
+.pio/
+.pioenvs/
+.piolibdeps/
+
+# Build outputs (publish as Release assets, do not commit)
+dist/
+*.bin
+*.elf
+*.map
+
+# IDE / OS
+.vscode/
+.DS_Store
+Thumbs.db
+
+# Local signing material — never commit
+*.p12
+*.p7b
+*.cer
+*.csr
+*.jks
+*.pem
+*.key
+*.bak
