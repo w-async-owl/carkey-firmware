@@ -703,10 +703,14 @@ static void handleCmd(const char* cmd, uint16_t connId) {
      A:unlock 能直接开门、Q:config 能带走 dkey、B:/E: 能刷固件 —— 原来这些
      对任何连上来的手机都敞开（特征默认权限是 READ|WRITE 不加密）。
      现在：链路先过加密（上面那道），再要求 trusted（用已有 LTK 加密）
-     或正处在配对窗口；设备还没指定「我的手机」时放行，否则新机配不进去。 */
+     或正处在配对窗口；设备还没指定「我的手机」时放行，否则新机配不进去。
+     v2.2.14：H:pair 是恢复入口，允许从「已加密但暂不可信」的链路发送，
+     否则手机被 pairQ 隔离后 App 无法开窗，只能去按装在车里的 BOOT。 */
   if (c0 == 'P' || c0 == 'W' || c0 == 'H' || c0 == 'A' || c0 == 'B' || c0 == 'E') {
     bool provision = blankDev;
-    if (!(hidConnTrusted(connId) || hidPairWindowActive() || provision)) {
+    bool pairCmd = (c0 == 'H' && s.startsWith("H:pair"));
+    if (!pairCmd &&
+        !(hidConnTrusted(connId) || hidPairWindowActive() || provision)) {
       logf("ctl deny %c conn=%u", c0, (unsigned)connId);
       respBegin();
       respAddStr("ERR:auth");

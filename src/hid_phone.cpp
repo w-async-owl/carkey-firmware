@@ -1247,8 +1247,10 @@ void hidLoop() {
     e.pairSeen = false;            // 本次已经判完：后续重加密不再复用这条证据
   }
 
-  /* v2.2.14：已经连着的隔离设备，在用户按 BOOT（或 App 打开配对）后不必断开重连：
-     窗口打开的下一拍直接解除隔离、写回 pairT 并转为可信。 */
+  /* v2.2.14：配对窗口打开时，已加密但未可信的非车机链路直接视为窗口内重新认证：
+     清掉它的 pairQ、写回 pairT、更新 trust/手机名单并转为可信。
+     这样隔离后 App 点“打开配对”即可恢复，不必拆车按 BOOT。
+     注意：H:pair 的 trusted 鉴权已在 blectl 中对加密链路放开，非加密链路仍挡在门外。 */
   if (pairWindowOpen()) {
     for (int i = 0; i < HID_MAX_PEER; i++) {
       HidPeer& e = g_peers[i];
@@ -1259,7 +1261,6 @@ void hidLoop() {
       char fphex[17];
       if (e.keyFpOk) keyFpToHex(e.keyFp, fphex, sizeof(fphex));
       else fphex[0] = 0;
-      if (!cfgPairQuarantined(String(b), e.keyFpOk, String(fphex))) continue;
       cfgPairQuarantineRemove(String(b), String(fphex));
       cfgPairTrustedRemoveByMac(String(b));
       cfgPairTrustedAdd(String(b), String(fphex));
@@ -1269,7 +1270,7 @@ void hidLoop() {
       e.ltkOk = true;
       e.pairSeen = false;
       e.newPair = false;
-      logf("auth pairQ cleared %s -> trusted (window)", b);
+      logf("auth window trust %s (pairQ cleared)", b);
       authLedOkay();
     }
   }
