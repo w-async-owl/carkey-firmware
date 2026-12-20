@@ -122,6 +122,15 @@ void cfgPairTrustedAdd(const String& mac, const String& fp);
 void cfgPairTrustedRemoveByMac(const String& mac);
 void cfgPairTrustedClear();
 
+// v2.2.14：窗口外新配对隔离名单（不删 bond、不断链，只让该绑定保持不可信）。
+// 条目格式与 pairT 相同：MAC|密钥指纹；只有在窗口/授权地址下重新配对或用户明确
+// “设为我的手机”、删除配对/恢复出厂时才解除。
+bool cfgPairQuarantined(const String& mac, bool keyOk, const String& fp);
+void cfgPairQuarantineAdd(const String& mac, const String& fp);
+void cfgPairQuarantineRemove(const String& mac, const String& fp);
+void cfgPairQuarantineClear();
+int cfgPairQuarantineCount();
+
 // ══════════════════════════════════════════════════════════════════════
 // 锁车动作链（2026-11-30）
 //

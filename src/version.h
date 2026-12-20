@@ -1,8 +1,21 @@
 #pragma once
 
 /* ══════════════════════════════════════════════════════════════════════
- * CarKey C3/S3 固件 —— 版本 2.2.13（修复 2.2.12 的 PWR 时效下溢）
+ * CarKey C3/S3 固件 —— 版本 2.2.14（窗口外新配对不再自动删 bond / 踢链）
  * ──────────────────────────────────────────────────────────────────────
+ * 2.2.14（fix/no-auto-unpair 分支）：
+ *   · 去掉窗口外新配对的自动删 bond + disconnect 出口（hidLoop rejectNew）：
+ *     不再调用 esp_ble_remove_bond_device()，不再主动断开手机链路。
+ *   · 新增 NVS pairQ 隔离名单：窗口外陌生新配对只记录 MAC + LTK 指纹并保持
+ *     untrusted（不控车/不允许高危命令），bond 保留；命中 pairQ 或隔离名单非空
+ *     且当前地址不在手机名单/trust 中时，回连也不能靠 byBond 自动变可信。
+ *   · 已授权手机因 RPA 轮换/手机重配而被判 authAddr=false 时，最多进入隔离，
+ *     不再被删 bond/踢链；在窗口内重配、授权地址重配、H:trust、W:del/H:wipe
+ *     会解除对应隔离。
+ *   · 断链时清理同地址暂存的 AUTH/KEY 事件，避免上一条异常连接残留的 pairSeen
+ *     把下一次正常回连误判为 newPair。
+ *   · Q:status 新增 pairQ 计数；bondDel 字段保留兼容，自动路径不再增加。
+ *
  * 2.2.13：
  *   · 修复 2.2.12 引入的 PWR 状态抖振：canTicks 的 pwr-stale / rx-silent 判断
  *     改用有符号差值。canLoop 开头取的 now 比帧处理时写入的 millis() 小 1~2ms，
@@ -575,4 +588,4 @@
  *   · 环形日志 200 行（Q:log 可读、App 可导出），记录 OTA 中止原因、门把手、上电、锁状态
  *   · 配置分块存 NVS：AppConfig 二进制结构一旦变长会清空 dkey/车机 MAC —— 新参数一律独立键
  * ══════════════════════════════════════════════════════════════════════ */
-#define CARKEY_FW_VERSION "2.2.13"
+#define CARKEY_FW_VERSION "2.2.14"

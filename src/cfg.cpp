@@ -439,6 +439,96 @@ void cfgPairTrustedClear() {
   prefs.remove("pairT");
 }
 
+// ── v2.2.14 窗口外新配对隔离名单（pairQ）───────────────────────
+// 窗口外出现陌生新配对时不再删 bond / 断链，改为在 NVS 记一条隔离记录：
+// MAC|LTK 指纹。以后回连哪怕 LTK 匹配（ltkOk=1），只要命中隔离记录也不可信；
+// 不能靠 RPA 换地址绕过——只要隔离名单非空，当前地址又不在手机名单/trust 里，
+// 也不允许按 byBond 自动信任。只有窗口内重配、授权地址重配、用户主动信任、
+// 删除配对或恢复出厂才清除对应记录/整个名单。
+static bool pairQEntryMatch(const String& entry, const String& mac, bool keyOk, const String& fp) {
+  int bar = entry.indexOf('|');
+  String emac = (bar < 0) ? entry : entry.substring(0, bar);
+  String efp = (bar < 0) ? String("") : entry.substring(bar + 1);
+  if (keyOk && efp.length() > 0) return efp.equalsIgnoreCase(fp);
+  return emac.equalsIgnoreCase(mac);
+}
+
+bool cfgPairQuarantined(const String& mac, bool keyOk, const String& fp) {
+  if (mac.length() < 17) return false;
+  String s = prefs.getString("pairQ", "");
+  int start = 0;
+  while (start < (int)s.length()) {
+    int semi = s.indexOf(';', start);
+    String one = (semi < 0) ? s.substring(start) : s.substring(start, semi);
+    if (one.length() > 0 && pairQEntryMatch(one, mac, keyOk, fp)) return true;
+    if (semi < 0) break;
+    start = semi + 1;
+  }
+  return false;
+}
+
+int cfgPairQuarantineCount() {
+  String s = prefs.getString("pairQ", "");
+  int count = 0;
+  int start = 0;
+  while (start < (int)s.length()) {
+    int semi = s.indexOf(';', start);
+    String one = (semi < 0) ? s.substring(start) : s.substring(start, semi);
+    if (one.length() >= 17) count++;
+    if (semi < 0) break;
+    start = semi + 1;
+  }
+  return count;
+}
+
+void cfgPairQuarantineAdd(const String& mac, const String& fp) {
+  if (mac.length() < 17) return;
+  cfgPairQuarantineRemove(mac, fp);
+  String s = prefs.getString("pairQ", "");
+  if (s.length() > 0) s += ";";
+  s += mac;
+  s += "|";
+  s += fp;
+  int count = 0;
+  for (int i = 0; i < (int)s.length(); i++) if (s.charAt(i) == ';') count++;
+  count++;
+  while (count > 16) {
+    int semi = s.indexOf(';');
+    if (semi < 0) break;
+    s = s.substring(semi + 1);
+    count--;
+  }
+  prefs.putString("pairQ", s);
+}
+
+void cfgPairQuarantineRemove(const String& mac, const String& fp) {
+  String s = prefs.getString("pairQ", "");
+  if (s.length() == 0) return;
+  String out = "";
+  int start = 0;
+  while (start < (int)s.length()) {
+    int semi = s.indexOf(';', start);
+    String one = (semi < 0) ? s.substring(start) : s.substring(start, semi);
+    int bar = one.indexOf('|');
+    String emac = (bar < 0) ? one : one.substring(0, bar);
+    String efp = (bar < 0) ? String("") : one.substring(bar + 1);
+    bool hit = one.length() > 0 && mac.length() >= 17 && emac.equalsIgnoreCase(mac);
+    if (!hit && fp.length() > 0 && efp.length() > 0) hit = efp.equalsIgnoreCase(fp);
+    if (one.length() > 0 && !hit) {
+      if (out.length() > 0) out += ";";
+      out += one;
+    }
+    if (semi < 0) break;
+    start = semi + 1;
+  }
+  if (out.length() > 0) prefs.putString("pairQ", out);
+  else prefs.remove("pairQ");
+}
+
+void cfgPairQuarantineClear() {
+  prefs.remove("pairQ");
+}
+
 // ── 锁车动作链 ────────────────────────────────────────────────
 // 读的时候带默认值 + 钳位：万一有人在网页上填了 999999，别让主循环
 // 卡在按毫秒算的间隔里。写的时候统一 cfgSave() —— 这些 key 都是本结构

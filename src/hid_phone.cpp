@@ -265,6 +265,20 @@ static void authPendApply() {
   portEXIT_CRITICAL(&g_authPendMux);
 }
 
+/* v2.2.14：断链时清掉同地址残留的暂存认证事件。
+   以前 KEY_EVT 暂存 5 秒，上一条异常中断的新配对刚断开、同地址马上重连时，
+   残留的 pairSeen 会把新连接误抬成 newPair。若同地址新链路已经建好则不清，
+   避免旧连接的断开事件把新连接的事件误删。 */
+static void authPendClear(const uint8_t* bda) {
+  portENTER_CRITICAL(&g_authPendMux);
+  for (int i = 0; i < AUTH_PEND_MAX; i++) {
+    if (g_pendAuth[i].used && memcmp(g_pendAuth[i].bda, bda, 6) == 0) {
+      memset(&g_pendAuth[i], 0, sizeof(PendingAuth));
+    }
+  }
+  portEXIT_CRITICAL(&g_authPendMux);
+}
+
 // ★ 只认「我的手机」：车机、家人手机都可能把 CarKeyLink 当键盘绑走。
 //   不认地址的话，关掉自己手机蓝牙，车机那条链路照样给出 -60 的信号，
 //   于是一直「在场」，还会按阈值来回开关锁。
@@ -342,9 +356,7 @@ uint32_t hidPairWindowLeftMs() {
 static volatile uint16_t g_nudgeConn = 0xFFFF;
 void hidNudgeEncrypt(uint16_t connId) { g_nudgeConn = connId; }
 
-/* ★ v2.2.5：自动删 bond 只保留一个极窄出口 —— 窗口外「新配对」被拒。
-   已配对的设备用 LTK 回连不会走这里；它们不再被删、不再被踢。
-   0x06 密钥缺失/认证失败也不删 bond（用户要求：非加密不控制即可）。 */
+/* ★ v2.2.14：保留诊断字段兼容 App（自动路径已不再删 bond，bondDel 正常恒为 0）。 */
 static volatile uint8_t  g_bondDelWhy = 0;
 static volatile uint32_t g_bondDel = 0;
 static volatile uint32_t g_bondDelMs = 0;
@@ -523,6 +535,15 @@ class PhoneCb : public BLEServerCallbacks {
     g_discMs = millis();
     g_advOn = false;          // 广播随连接被系统停掉了，标记为待重开
     g_advOk = false;
+    /* v2.2.14：没有新链路同地址还在时，清掉上一条连接遗留的暂存认证事件。 */
+    bool sameAddrAlive = false;
+    for (int i = 0; i < HID_MAX_PEER; i++) {
+      if (g_peers[i].used && memcmp(g_peers[i].bda, p->disconnect.remote_bda, 6) == 0) {
+        sameAddrAlive = true;
+        break;
+      }
+    }
+    if (!sameAddrAlive) authPendClear(p->disconnect.remote_bda);
     // ★ 记下 reason：0x16=对端主动断、0x08=连接超时、0x13=对端终止、0x3B=不可接受参数。
     //   没有这个码，20 秒一次的断链到底是谁断的只能猜。
 
@@ -1069,8 +1090,8 @@ void hidLoop() {
     return;
   }
 
-  /* v2.2.5.3：不再有自动删 bond 的出口。删 bond 只保留用户主动操作
-     （H:unpair / W:del / H:wipe），正常使用不会动配对信息。 */
+  /* v2.2.14：不再有自动删 bond 的出口。删 bond 只保留用户主动操作
+     （H:unpair / W:del / H:wipe），窗口外新配对只进 pairQ 隔离，不踢链。 */
 
   /* ★★★ v1.80：**不再定时查绑定表**。esp_ble_get_bond_device_num() 同样是同步
      栈调用（排队给 btc_task 再等回执），和连接间隔那条一起把主循环挂死过三次。
@@ -1134,29 +1155,25 @@ void hidLoop() {
     /* ★ 用「认证那一刻」的窗口状态（或现在仍开着）判定，而不是只看现在。
        H:trust / BOOT 关窗可能就发生在 AUTH_CMPL 之后、这里处理之前。 */
     bool winOpen = e.authWin || pairWindowOpen();
-    /* ★★★ v2.2.5.8（用户要求：已绑定设备永久信任；仅在配对窗口里才允许配对成功）：
-       · 已绑定设备回连（!newPair 且用已有 LTK 加密成功，ltkOk）→ trusted，
-         不再看 pairT 白名单（回连 key_present=0 拿不到 LTK 指纹，RPA 轮换后
-         按 MAC 也必然对不上，会把已绑定手机永久锁死在 untrusted）。
-         pairT 指纹命中同样 trusted，仅作附加记录。
-       · 窗口内新配对：写 pairT 记录 → trusted。
-       · 窗口外新配对：**当场删掉刚建的 bond 并断开这条链路**（rejectNew）——
-         配对不成功，也不留任何以后能被当成“已绑定设备”信任的绑定。
-         只针对“这次现场新配对”的链路，已绑定设备的回连永远不走这里。 */
+    /* ★★★ v2.2.14（去自动踢配对）：
+       · 已绑定设备回连（!newPair 且用已有 LTK 加密成功，ltkOk）→ trusted；
+       · 窗口内 / 已授权地址的新配对 → 写 pairT、清 pairQ → trusted；
+       · 窗口外陌生新配对 → 不删 bond、不断链，只写 pairQ 隔离名单并保持
+         untrusted（不执行控车/高危操作）。以后回连命中 pairQ 或隔离名单存在
+         而地址又不在手机名单/trust 里时，不能靠 byBond 自动翻成可信。
+       · 除 App 主动 W:del / H:unpair / H:wipe 外，不在任何自动路径动 bond。 */
     char fphex[17];
     if (e.keyFpOk) keyFpToHex(e.keyFp, fphex, sizeof(fphex));
     else fphex[0] = 0;
     bool trustedNow = false;
-    bool rejectNew = false;
-    /* ★ v2.2.5.14（用户要求）：已授权地址（授权手机名单 / trust 地址）允许
-       窗口外自动重新配对 —— 手机自己丢了 bond、或系统重装后回连，不会因为
-       窗口没开被当陌生人拒绝，进而落入「删 bond → 手机再弹配对」的死循环。
-       其他陌生设备窗口外新配对仍然全部拒绝。 */
+    /* ★ v2.2.5.14：已授权地址（授权手机名单 / trust 地址）允许窗口外自动重新配对。
+       v2.2.14：即使 RPA 轮换导致这里没匹配上，也只会被隔离，不再被删 bond/踢链。 */
     bool authAddr = (cfgPhoneFind(b) >= 0) ||
                     (cfgTrustAddr().length() >= 17 &&
                      cfgTrustAddr().equalsIgnoreCase(String(b)));
     if (e.newPair) {
       if (winOpen || authAddr) {
+        cfgPairQuarantineRemove(String(b), String(fphex));
         cfgPairTrustedRemoveByMac(String(b));
         cfgPairTrustedAdd(String(b), String(fphex));
         trustedNow = true;
@@ -1164,24 +1181,36 @@ void hidLoop() {
              winOpen ? "window" : "authorized");
       } else {
         trustedNow = false;
-        rejectNew = true;
-        logf("auth newpair %s -> reject (outside window)", b);
+        cfgPairQuarantineAdd(String(b), String(fphex));
+        logf("auth newpair %s -> untrusted (quarantined)", b);
         authLedDeny();
         e.pairSeen = false;          // 消费掉，别留给下一次认证再翻案
       }
     } else {
-      /* ★ v2.2.5.8：已绑定设备永久信任 —— 用已有 LTK 加密成功即 trusted，
-         不依赖 pairT 指纹/MAC 匹配（key_present=0 + RPA 轮换必然匹配失败）。 */
+      /* ★ v2.2.5.8：已绑定设备永久信任；v2.2.14 在此基础上加 pairQ 隔离检查：
+         窗口外被隔离过的绑定不能再靠 byBond 自动可信。若隔离名单非空，
+         当前地址又不在手机名单/trust 里（RPA 轮换或隔离设备换地址），
+         也保守地不允许 byBond 自动翻案。 */
       bool byBond = e.ltkOk;
       bool byPair = cfgPairTrustedMatch(String(b), e.keyFpOk, String(fphex));
+      bool quarantined = cfgPairQuarantined(String(b), e.keyFpOk, String(fphex));
+      bool qActive = cfgPairQuarantineCount() > 0;
+      if (byBond && !byPair && (quarantined || (qActive && !authAddr))) {
+        byBond = false;
+        logf("auth trust %s blocked by pairQ (%s)", b,
+             quarantined ? "match" : "active+unknown-addr");
+      }
       trustedNow = byBond || byPair;
       if (trustedNow) logf("auth trust %s by %s", b, byBond ? "bond" : "pairT");
-      else logf("auth not trusted %s ltk=%d -> untrusted", b, (int)e.ltkOk);
+      else if (!quarantined && !qActive)
+        logf("auth not trusted %s ltk=%d -> untrusted", b, (int)e.ltkOk);
+      else
+        logf("auth not trusted %s ltk=%d -> quarantined", b, (int)e.ltkOk);
     }
 
-    /* 新配对就算新增了一条绑定（计数只为 ltkOk/locked 判定，不删任何东西）。
-       窗口外被拒的那次不算（马上删掉，不占绑定槽）。 */
-    if (e.newPair && !rejectNew && g_bondCache < 1) g_bondCache = 1;
+    /* 新配对保留 bond（不再删掉），所以绑定计数也抬到至少 1；
+       它只影响 ltkOk/locked 判定，不代表 trusted。 */
+    if (e.newPair && g_bondCache < 1) g_bondCache = 1;
     e.trusted = trustedNow;
     // 手机的蓝牙地址会轮换：确认是「用已有密钥加密」之后，把页面显示的地址
     // 跟着更新成当前这个，免得用户看到旧地址以为连错了。
@@ -1204,27 +1233,10 @@ void hidLoop() {
       }
     }
     if (!e.keyFpOk) logf("auth key missing %s (AUTH_CMPL key_present=0)", b);
-    logf("auth ok age=%ums tr=%d ltk=%d pair=%d bonds=%d %s",
+    logf("auth ok age=%ums tr=%d ltk=%d pair=%d bonds=%d pairQ=%d %s",
          (unsigned)(millis() - e.connMs),
-         (int)e.trusted, (int)e.ltkOk, (int)e.newPair, (int)g_bondCache, b);
-    if (rejectNew) {
-      /* ★ v2.2.5.8：窗口外新配对 —— 配对不成功：删掉刚建的 bond + 断开这条链路。
-         只走这一条（判定为本次现场新配对且窗口没开），已绑定设备回连不经过这里；
-         这也是唯一会在非用户命令下动 bond 的出口。 */
-      btCall("rm_bond_window");
-      esp_ble_remove_bond_device(e.bda);
-      btCallDone();
-      g_bondDel++;
-      g_bondDelWhy = 2;
-      g_bondDelMs = millis();
-      g_lastKickMs = millis();
-      g_kickCnt++;
-      logf("bond removed %s why=2 (newpair outside window)", b);
-      if (g_bondCache > 0) g_bondCache--;
-      if (g_srv) g_srv->disconnect(e.connId);
-      memset(&e, 0, sizeof(HidPeer));
-      continue;
-    }
+         (int)e.trusted, (int)e.ltkOk, (int)e.newPair, (int)g_bondCache,
+         (int)cfgPairQuarantineCount(), b);
     e.pairSeen = false;            // 本次已经判完：后续重加密不再复用这条证据
   }
 
@@ -1512,6 +1524,8 @@ String hidSetTrustHere() {
   peerToStr(g_peers[idx].bda, s, sizeof(s));
   cfgSetTrustAddr(String(s));
   cfgClearTrustKey();        // 旧版存过的密钥字节作废，别再让它左右判定
+  /* v2.2.14：用户明确“设为我的手机”，解除这台设备的隔离记录。 */
+  cfgPairQuarantineRemove(String(s), String(""));
   // 这一台从此就是「我的手机」：它刚建的绑定就是以后比对的那把密钥。
   // 本次链路如果是现场刚配的（ltkOk=0），也当场按已验证处理，
   // 否则绑完还要再连一次才生效。
@@ -1630,6 +1644,7 @@ int hidClearBonds() {
   cfgClearTrustAddr();
   cfgClearTrustKey();
   cfgPairTrustedClear();           /* v2.2.5.5：App 恢复出厂/清全部配对时清可信配对实例名单 */
+  cfgPairQuarantineClear();        /* v2.2.14：隔离名单一起清 */
   cfgWlClear();                    /* ★ v1.94：名单一起清，别留 5 条"幽灵手机" */
   for (int i = 0; i < HID_MAX_PEER; i++) {
     if (!g_peers[i].used) continue;
@@ -1753,6 +1768,7 @@ bool hidUnpairOne(const char* mac, uint16_t keepConn) {
 
   cfgPhoneRemove(txt);
   cfgPairTrustedRemoveByMac(txt);  /* v2.2.5.5：App 删除这台手机的配对时清它的可信实例 */
+  cfgPairQuarantineRemove(txt, String(""));  /* v2.2.14：同时清掉它的隔离记录 */
 
   /* 删空了 → 开 3 分钟窗口。不开的话下一台手机在窗口外配对会被当场拒掉+删绑定，
      用户会觉得"删完再加不回去了"。 */
@@ -1795,14 +1811,15 @@ String hidStatusJson() {
   j += "\"ltk\":" + String(peerLtkAny() ? "true" : "false") + ",";
   j += "\"adv\":" + String(g_advOn ? "true" : "false") + ",";
   j += "\"advFail\":" + String(g_advFail) + ",";
-  /* ★ 2026-12-14：认证/踢链记账 —— 「配对凭空没了」现场只要看这三个数：
+  /* ★ 2026-12-14：认证/踢链记账 —— 「配对凭空没了」现场只要看这几个数：
      authF 一直在涨 = 有人在反复认证失败；auth06 = 其中 key missing；
      kick 涨得比 links 快 = 一直在踢链路（SMP 被我们打断）。 */
   j += "\"authF\":" + String(g_authFail) + ",";
   j += "\"auth06\":" + String(g_auth06) + ",";
   j += "\"kick\":" + String(g_kickCnt) + ",";
-  /* ★ 2026-12-14：自动删 bond 的记账（why: 1=0x06 无密钥 2=窗口外新配对被拒）。
-     下次「配对不起」先看这两个：bondDel 涨了 = 固件删的；不涨 = 手机/栈删的。 */
+  /* v2.2.14：pairQ = 被隔离的窗口外新配对数量。bondDel 保留兼容，但自动路径
+     已不再删 bond（只有用户主动删除配对/恢复出厂才会动 bond）。 */
+  j += "\"pairQ\":" + String(cfgPairQuarantineCount()) + ",";
   j += "\"bondDel\":" + String(g_bondDel) + ",";
   j += "\"bondDelWhy\":" + String((unsigned)g_bondDelWhy) + ",";
   j += "\"bondDelAgo\":" +
