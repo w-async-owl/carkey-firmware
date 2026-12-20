@@ -1195,7 +1195,14 @@ void hidLoop() {
       bool byPair = cfgPairTrustedMatch(String(b), e.keyFpOk, String(fphex));
       bool quarantined = cfgPairQuarantined(String(b), e.keyFpOk, String(fphex));
       bool qActive = cfgPairQuarantineCount() > 0;
-      if (byBond && !byPair && (quarantined || (qActive && !authAddr))) {
+      /* v2.2.14：App 没有“设为我的手机”入口，所以配对窗口（BOOT / App 打开配对）
+         也是隔离设备的人工恢复出口：窗口内回连直接解除隔离并转为可信。 */
+      if (winOpen && byBond && !byPair && (quarantined || qActive)) {
+        cfgPairQuarantineRemove(String(b), String(fphex));
+        cfgPairTrustedRemoveByMac(String(b));
+        cfgPairTrustedAdd(String(b), String(fphex));
+        logf("auth pairQ cleared %s -> trusted (window)", b);
+      } else if (byBond && !byPair && (quarantined || (qActive && !authAddr))) {
         byBond = false;
         logf("auth trust %s blocked by pairQ (%s)", b,
              quarantined ? "match" : "active+unknown-addr");
@@ -1238,6 +1245,33 @@ void hidLoop() {
          (int)e.trusted, (int)e.ltkOk, (int)e.newPair, (int)g_bondCache,
          (int)cfgPairQuarantineCount(), b);
     e.pairSeen = false;            // 本次已经判完：后续重加密不再复用这条证据
+  }
+
+  /* v2.2.14：已经连着的隔离设备，在用户按 BOOT（或 App 打开配对）后不必断开重连：
+     窗口打开的下一拍直接解除隔离、写回 pairT 并转为可信。 */
+  if (pairWindowOpen()) {
+    for (int i = 0; i < HID_MAX_PEER; i++) {
+      HidPeer& e = g_peers[i];
+      if (!e.used || !e.enc || e.trusted) continue;
+      if (isCarBda(e.bda)) continue;
+      char b[20];
+      peerToStr(e.bda, b, sizeof(b));
+      char fphex[17];
+      if (e.keyFpOk) keyFpToHex(e.keyFp, fphex, sizeof(fphex));
+      else fphex[0] = 0;
+      if (!cfgPairQuarantined(String(b), e.keyFpOk, String(fphex))) continue;
+      cfgPairQuarantineRemove(String(b), String(fphex));
+      cfgPairTrustedRemoveByMac(String(b));
+      cfgPairTrustedAdd(String(b), String(fphex));
+      cfgSetTrustAddr(String(b));
+      if (cfgPhoneFind(b) < 0) cfgPhoneAdd(b);
+      e.trusted = true;
+      e.ltkOk = true;
+      e.pairSeen = false;
+      e.newPair = false;
+      logf("auth pairQ cleared %s -> trusted (window)", b);
+      authLedOkay();
+    }
   }
 
   // ★ 开机自检：说好了「我的手机」却一条绑定都没有 = 绑定记录丢了。

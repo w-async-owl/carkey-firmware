@@ -10,8 +10,9 @@
  *     untrusted（不控车/不允许高危命令），bond 保留；命中 pairQ 或隔离名单非空
  *     且当前地址不在手机名单/trust 中时，回连也不能靠 byBond 自动变可信。
  *   · 已授权手机因 RPA 轮换/手机重配而被判 authAddr=false 时，最多进入隔离，
- *     不再被删 bond/踢链；在窗口内重配、授权地址重配、H:trust、W:del/H:wipe
- *     会解除对应隔离。
+ *     不再被删 bond/踢链；配对窗口（按 BOOT 或 App「打开配对」）内回连或已在线
+ *     的隔离设备会自动解除隔离并转为可信（不依赖 App 是否有“设为我的手机”入口）；
+ *     窗口内/授权地址重配、H:trust、W:del/H:wipe 同样会清对应隔离。
  *   · 断链时清理同地址暂存的 AUTH/KEY 事件，避免上一条异常连接残留的 pairSeen
  *     把下一次正常回连误判为 newPair。
  *   · Q:status 新增 pairQ 计数；bondDel 字段保留兼容，自动路径不再增加。
