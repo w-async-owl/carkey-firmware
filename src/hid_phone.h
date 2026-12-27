@@ -81,6 +81,8 @@ uint32_t hidPairWindowLeftMs();
    两个函数都不做堆分配、不加锁，可以在 btc_task 里安全调用。 */
 bool hidConnEncrypted(uint16_t connId);
 bool hidConnTrusted(uint16_t connId);
+void hidMarkRecovery(uint16_t connId);    // 2.2.15：未加密恢复链路，停止催加密
+void hidClearRecovery(uint16_t connId);   // 2.2.15：收到需要加密的控制命令，恢复正常催加密
 uint16_t hidPeerMtu(uint16_t connId);     // v2.2.5.6：这条连接协商后的 MTU（未协商=23）
 bool hidPairWindowActive();
 bool hidTrustSet();                      // 是否已指定「我的手机」（缓存值）

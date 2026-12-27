@@ -913,9 +913,10 @@ void loop() {
     /* ★ v1.29：心跳带上空闲堆与最小堆。
        如果是「跑一会儿堆被吃光」导致的 panic，minh 那一列会先掉到很低。
        minh 只增不减（ESP.getMinFreeHeap），是整段开机过程的最低水位。 */
-    logf("HB p=%d lv=%d lk=%u pl=%d/%d car=%d c=%d h=%u minh=%u",
+    logf("HB p=%d lv=%d lk=%u pl=%d/%d car=%d c=%d a=%d lnk=%d h=%u minh=%u",
          (int)proxPresent(), (int)proxLeaving(), (unsigned)proxLinkUpSec(),
          (int)g_planTag, (int)g_planIdx, (int)bleLinked(), hidPeerCount(),
+         hidAdvOn() ? 1 : 0, hidLinkCount(),
          (unsigned)ESP.getFreeHeap(), (unsigned)ESP.getMinFreeHeap());
     Serial.printf("[HB] heap=%u present=%d link=%us peers=%d\n",
                   ESP.getFreeHeap(), proxPresent(), (unsigned)proxLinkUpSec(), hidPeerCount());

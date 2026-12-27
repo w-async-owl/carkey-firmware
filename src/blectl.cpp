@@ -128,6 +128,19 @@ static bool isRebootCmd(const char* s, size_t n) {
   return memcmp(s, "H:reboot", 8) == 0 || memcmp(s, "A:reboot", 8) == 0;
 }
 
+/* 2.2.15：未配对恢复入口。只认 H:pair 或 H:pair=<纯数字>，避免把
+   H:pairxxxx 之类的脏命令当成开窗命令放行。 */
+static bool isPairCmd(const char* s, size_t n) {
+  while (n && (s[n - 1] == '\0' || s[n - 1] == '\r' || s[n - 1] == '\n' || s[n - 1] == ' ')) n--;
+  if (n < 6 || memcmp(s, "H:pair", 6) != 0) return false;
+  if (n == 6) return true;
+  if (s[6] != '=' || n == 7) return false;
+  for (size_t i = 7; i < n; i++) {
+    if (s[i] < '0' || s[i] > '9') return false;
+  }
+  return true;
+}
+
 /* ── 回调（btc_task）──────────────────────────────────────────────── */
 /* ★ 诊断计数器：App 每写一次 +1。DSTATUS 的 "wr" 字段能看出
    「写有没有真的到达固件」—— 用来区分 App 侧写失败 与 固件侧拒收。 */
@@ -145,11 +158,21 @@ void bctlOnWrite(const uint8_t* d, size_t n, uint16_t connId) {
      链路能连、能读，但没加密的写入一律丢弃，并立刻催一次加密（手机已绑定
      时拿 LTK 一加密就通，App 重试即可）。 */
   bool rbCmd = isRebootCmd((const char*)d, n);
+  bool pairCmd = isPairCmd((const char*)d, n);
+  bool safeQ = isSafeQuery((const char*)d, n);
   if (!hidConnEncrypted(connId)) {
-    if (!rbCmd) hidNudgeEncrypt(connId);
+    /* 2.2.15：H:pair / 只读诊断 / H:reboot 是未配对恢复通道，不能触发“催加密”；
+       否则会和手机系统 HID 的 SMP 撞车，或把恢复链路弹成系统配对/0x06。
+       只有真正需要加密的控制命令才催一次。 */
+    if (!rbCmd && !pairCmd && !safeQ) {
+      hidClearRecovery(connId);
+      hidNudgeEncrypt(connId);
+    } else {
+      hidMarkRecovery(connId);
+    }
     /* 还没指定「我的手机」= 出厂/刚刷完整包，这时候按老规矩全放行，
        否则新机永远配不进去（加密谈不成时连配置都写不了）。 */
-    if (hidTrustSet() && !rbCmd && !isSafeQuery((const char*)d, n)) { g_wrDropNoEnc++; return; }
+    if (hidTrustSet() && !rbCmd && !pairCmd && !safeQ) { g_wrDropNoEnc++; return; }
   }
 
   /* 二进制片：0x01 | seq(4B LE) | data */
@@ -377,7 +400,7 @@ static void doConfigSave(const String& body) {
 }
 
 /* ── 状态 / 功耗 ──────────────────────────────────────────────────── */
-static String statusJson() {
+static String statusJson(uint16_t connId = 0xFFFF) {
   String j = "{";
   /* v1.59：固件版本。App 配置页进页面自动读，用来核对设备跑的是哪一版；
      老固件没有这个字段，App 会显示「未上报」而不是猜。 */
@@ -416,6 +439,12 @@ static String statusJson() {
   /* ★ 2026-12-13（用户：「App 做个配对开关，别每次都按 BOOT」）：
      配对窗口剩余秒数（0 = 关着）。App 用它显示倒计时、切换按钮文案。 */
   j += ",\"pairWin\":" + String((unsigned)(hidPairWindowLeftMs() / 1000));
+  /* ★ 2.2.15：给 App 区分「当前这条控制链路」是否已加密/可信。
+     未加密恢复链路仍可读 Q:status / Q:log / 发 H:pair，但不能读 Q:config/W:list；
+     App 用这两个字段跳过必然失败/超时的配置/名单读取。 */
+  bool linkEnc = hidConnEncrypted(connId);
+  j += ",\"linkEnc\":" + String(linkEnc ? "true" : "false");
+  j += ",\"linkTrust\":" + String(hidConnTrusted(connId) ? "true" : "false");
   j += "}";
   return j;
 }
@@ -693,11 +722,41 @@ static void handleCmd(const char* cmd, uint16_t connId) {
      ★ v1.57：设备还没指定「我的手机」（出厂 / NVS 被整片覆盖）时全放行 ——
      这里原来比 bctlOnWrite 严：写能进、读被丢，于是 App 的「车钥匙配置」页
      永远读不到 Q:config，界面停在读取中，用户看到的就是「进不去」。
-     空设备没有任何可保护的东西（dkey 本来就是空的），放开读才是自洽的。 */
-  bool blankDev = !hidTrustSet();
-  if (!hidConnEncrypted(connId) && !blankDev && !isSafeQuery(s.c_str(), s.length())) return;
-
+     空设备没有任何可保护的东西（dkey 本来就是空的），放开读才是自洽的。
+     ★ 2.2.15：H:pair 是未配对手机的恢复入口，也允许从完全未加密的链路发送。 */
   char c0 = s[0];
+  bool blankDev = !hidTrustSet();
+  bool pairCmd = (c0 == 'H' && isPairCmd(s.c_str(), s.length()));
+  if (!hidConnEncrypted(connId) && !blankDev && !pairCmd &&
+      !isSafeQuery(s.c_str(), s.length())) return;
+
+  /* 2.2.15：未加密链路开配对窗口的安全闸：
+     ① OTA 期间不接；
+     ② 只要有任意一条手机链路已经完成加密（说明车主/已授权手机在线），
+        未加密的陌生链路不能抢开窗口。只有“手机丢了配对、当前没有任何
+        加密手机在线”时才允许走未加密恢复入口。
+     注意这里不能调用 hidConnected() —— 它会把当前这条未加密恢复链路
+     自己也数进去，导致永远拒绝。hidEncCount() 只数已完成加密的链路。 */
+  if (pairCmd && !hidConnEncrypted(connId)) {
+    int pairSec = 120;
+    int peq = s.indexOf('=');
+    if (peq >= 0) pairSec = s.substring(peq + 1).toInt();
+    bool pairClose = (peq >= 0 && pairSec <= 0);
+    if (!pairClose && bctlOtaActive()) {
+      respBegin();
+      respAddStr("ERR:ota");
+      respCommit();
+      return;
+    }
+    if (!pairClose && hidEncCount() > 0) {
+      logf("pair unenc deny encN=%d conn=%u", hidEncCount(), (unsigned)connId);
+      respBegin();
+      respAddStr("ERR:busy");
+      respCommit();
+      return;
+    }
+    logf("pair unenc %s conn=%u", pairClose ? "close" : "allow", (unsigned)connId);
+  }
 
   /* ★ v1.49：高危命令必须来自「我的手机」。
      A:unlock 能直接开门、Q:config 能带走 dkey、B:/E: 能刷固件 —— 原来这些
@@ -705,10 +764,10 @@ static void handleCmd(const char* cmd, uint16_t connId) {
      现在：链路先过加密（上面那道），再要求 trusted（用已有 LTK 加密）
      或正处在配对窗口；设备还没指定「我的手机」时放行，否则新机配不进去。
      v2.2.14：H:pair 是恢复入口，允许从「已加密但暂不可信」的链路发送，
-     否则手机被 pairQ 隔离后 App 无法开窗，只能去按装在车里的 BOOT。 */
+     否则手机被 pairQ 隔离后 App 无法开窗，只能去按装在车里的 BOOT。
+     v2.2.15：未加密链路通过上面的 hidEncCount==0 安全闸后也放行。 */
   if (c0 == 'P' || c0 == 'W' || c0 == 'H' || c0 == 'A' || c0 == 'B' || c0 == 'E') {
     bool provision = blankDev;
-    bool pairCmd = (c0 == 'H' && s.startsWith("H:pair"));
     if (!pairCmd &&
         !(hidConnTrusted(connId) || hidPairWindowActive() || provision)) {
       logf("ctl deny %c conn=%u", c0, (unsigned)connId);
@@ -733,7 +792,7 @@ static void handleCmd(const char* cmd, uint16_t connId) {
     what.trim();
     respBegin();
     if (what == "status") {
-      respAddStr(statusJson());
+      respAddStr(statusJson(connId));
     } else if (what == "config") {
       respAddStr(cfgToJson());
     } else if (what == "power") {

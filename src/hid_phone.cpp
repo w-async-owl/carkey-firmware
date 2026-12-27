@@ -146,6 +146,7 @@ struct HidPeer {
   bool authWin;       // ★ 2026-12-14：本次 AUTH_CMPL 成功时配对窗口是开着的（之后关窗不能翻案）
   uint64_t keyFp;     // ★ v2.2.5.5：本次链路的 LTK 指纹（配对实例身份，不随 RPA 变化）
   bool keyFpOk;       // 本次 AUTH_CMPL 是否带回了有效 key
+  bool recovery;      // ★ 2.2.15：这条未加密链路正在走 App 恢复入口（Q:status/Q:log/H:pair），别再催加密
   uint16_t connId;
   uint16_t mtu;       // ★ v2.2.5.6：协商后的 MTU；未协商时 23
   uint32_t connMs;
@@ -386,6 +387,17 @@ static int peerLinkCount() {
   return n;
 }
 
+static bool isCarBda(const uint8_t* bda);
+
+/* 2.2.15：只数“手机”的加密链路。车机偶尔会把 CarKeyLink 当键盘连上来，
+   它也可能加密，但绝不能算成“已有加密手机在线”，否则未配对恢复会被它挡住。 */
+static int peerPhoneEncCount() {
+  int n = 0;
+  for (int i = 0; i < HID_MAX_PEER; i++)
+    if (g_peers[i].used && g_peers[i].enc && !isCarBda(g_peers[i].bda)) n++;
+  return n;
+}
+
 static int peerEncCount() {
   int n = 0;
   for (int i = 0; i < HID_MAX_PEER; i++)
@@ -493,6 +505,15 @@ class PhoneCb : public BLEServerCallbacks {
     g_peerStr[sizeof(g_peerStr) - 1] = 0;
 
     g_links++;
+    /* ★ 2026-12-25（真机：车机把 CarKeyLink 当键盘连上来后，手机再也搜不到设备，
+       走近不自动连，只有打开 App 直连才解锁）：
+       控制器在任意连接建立时会停掉广播，但 onConnect 原来没把 g_advOk 清掉；
+       车机那条未加密链路不算 peerAny()，hidLoop 以为广播还在跑，永远不重开。
+       先在连接回调里把广播状态清掉，由 hidLoop 按 peerAny()/窗口重新决定是否广播；
+       车机连着但手机没连时，广播会在下一拍自动恢复。 */
+    g_advOn = false;
+    g_advOk = false;
+    g_advTryMs = millis() - 1500UL;
     /* v1.32：原来这里 Serial.printf + logf 双份格式化，在 3KB 协议栈任务里必炸，已删 */
     logDefer(DL_PEER_LINK, p->connect.remote_bda, 0, 0);   // v1.32：格式化留给主循环
     /* ★ v1.45：这里不再预热车机链路。
@@ -1219,11 +1240,13 @@ void hidLoop() {
        它只影响 ltkOk/locked 判定，不代表 trusted。 */
     if (e.newPair && g_bondCache < 1) g_bondCache = 1;
     e.trusted = trustedNow;
-    // 手机的蓝牙地址会轮换：确认是「用已有密钥加密」之后，把页面显示的地址
-    // 跟着更新成当前这个，免得用户看到旧地址以为连错了。
-    if (e.trusted && e.ltkOk && !cfgTrustAddr().equalsIgnoreCase(String(b))) {
+    // 手机的蓝牙地址会轮换：只要本次已经判成可信（包括 BOOT 窗口里刚配好的
+    // 新地址），就把「我的手机」同步成当前这个。以前要求 e.ltkOk 才更新，
+    // 新配对首连 ltkOk=false → 旧离线 MAC 继续被标成我的手机、新在线行不是，
+    // 必须重启一次等 LTK 回连才纠正。这里立即更新，和重启后的结果保持一致。
+    if (e.trusted && !cfgTrustAddr().equalsIgnoreCase(String(b))) {
       cfgSetTrustAddr(String(b));
-      logf("trust addr refresh %s", b);
+      logf("trust addr refresh %s ltk=%d pair=%d", b, (int)e.ltkOk, (int)e.newPair);
     }
     if (e.trusted) authLedOkay();
 
@@ -1364,7 +1387,13 @@ void hidLoop() {
     // 没绑定的也来不及把链路当成「可用」。
     uint32_t firstMs = locked ? 600 : kBackoff[0];
     bool due = first ? (age >= firstMs) : (nowMs - e.tryMs >= kBackoff[bi]);
-    if (!isCarBda(e.bda) && !pairWindowOpen() && due && e.tries < 5) {
+    /* 2.2.15：未配对恢复场景 —— 当前没有任何已加密手机在线，且这条链路的
+       地址不是已保存的「我的手机」时，不要 600ms 抢发加密。手机侧配对
+       已丢时，这一下会弹系统配对/触发 0x06，反而破坏 App 的未加密恢复链路；
+       等它发 Q:status/Q:log/H:pair 时会被标记 recovery，彻底不再催。 */
+    bool allowNudge = e.recovery ? false
+                     : (bdaIsTrusted(e.bda) || hidEncCount() > 0 || e.tries > 0);
+    if (!isCarBda(e.bda) && !pairWindowOpen() && allowNudge && due && e.tries < 5) {
       e.tryMs = nowMs;
       if (e.tries < 255) e.tries++;
       char b[20];
@@ -1473,6 +1502,33 @@ bool hidConnTrusted(uint16_t connId) {
   return false;
 }
 
+/* ★ 2.2.15：未加密链路上收到 App 的恢复命令（Q:status/Q:log/H:pair 等）后，
+   标记这条 peer 为 recovery，主循环不再对它发 esp_ble_set_encryption。
+   否则手机侧配对已丢时，固件的 600ms 催加密会先弹系统配对/触发 0x06，
+   把本来要用来开窗的未加密恢复链路搅乱。可在 btc_task 写回调里安全调用。 */
+void hidMarkRecovery(uint16_t connId) {
+  if (connId == 0xFFFF) return;
+  for (int i = 0; i < HID_MAX_PEER; i++) {
+    if (g_peers[i].used && g_peers[i].connId == connId) {
+      /* 已保存的「我的手机」仍按原来的快路径催加密；只有“没有任何加密手机
+         在线 + 地址不是我的手机”的未配对恢复链路才按恢复链路处理。 */
+      if (bdaIsTrusted(g_peers[i].bda) || peerPhoneEncCount() > 0) return;
+      g_peers[i].recovery = true;
+      return;
+    }
+  }
+}
+
+void hidClearRecovery(uint16_t connId) {
+  if (connId == 0xFFFF) return;
+  for (int i = 0; i < HID_MAX_PEER; i++) {
+    if (g_peers[i].used && g_peers[i].connId == connId) {
+      g_peers[i].recovery = false;
+      return;
+    }
+  }
+}
+
 /* ★ v2.2.5.6：给控制通道用 —— 这条连接协商到的 MTU（没记录就按 23）。 */
 uint16_t hidPeerMtu(uint16_t connId) {
   for (int i = 0; i < HID_MAX_PEER; i++)
@@ -1492,7 +1548,7 @@ bool hidOn() { return g_on; }
 int hidPeerCount() { return peerCount(); }
 bool hidAdvOn() { return g_advOn; }
 int hidLinkCount() { return peerLinkCount(); }
-int hidEncCount() { return peerEncCount(); }
+int hidEncCount() { return peerPhoneEncCount(); }
 
 /* ★ v1.56：链路连续在线时长（毫秒）。判定层的「到场」只看它。
    0 = 没有可信链路。多台可信设备时取最长的那条（先连上的那条没断，
@@ -1835,7 +1891,7 @@ String hidStatusJson() {
   j += "\"keys\":\"" + keysHex + "\",";
   j += "\"conn\":" + String(peerAny() ? "true" : "false") + ",";
   j += "\"link\":" + String(peerLinkCount()) + ",";
-  j += "\"encN\":" + String(peerEncCount()) + ",";
+  j += "\"encN\":" + String(peerPhoneEncCount()) + ",";
   j += "\"peers\":" + String(peerCount()) + ",";
   j += "\"linkMs\":" + String(hidLinkUpMs()) + ",";
   j += "\"links\":" + String(g_links) + ",";
